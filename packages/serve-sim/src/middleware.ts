@@ -136,7 +136,16 @@ function loadHtml(): string {
 export interface SimMiddlewareOptions {
   /** Base path to serve the preview at. Default: "/.sim" */
   basePath?: string;
+  /** SSE is unavailable through Cloudflare Quick Tunnels. Default: true. */
+  eventStreams?: boolean;
 }
+
+interface CliMiddlewareOptions {
+  proxyStreams?: boolean;
+  managedDeviceSwitch?: boolean;
+}
+
+const CLI_OPTIONS = Symbol.for("serve-sim.internal.cliMiddlewareOptions");
 
 /**
  * Connect-style middleware that serves the simulator preview UI.
@@ -148,6 +157,10 @@ export interface SimMiddlewareOptions {
  */
 export function simMiddleware(options?: SimMiddlewareOptions) {
   const base = (options?.basePath ?? "/.sim").replace(/\/+$/, "");
+  const eventStreams = options?.eventStreams ?? true;
+  const cliOptions = (options as SimMiddlewareOptions & {
+    [CLI_OPTIONS]?: CliMiddlewareOptions;
+  } | undefined)?.[CLI_OPTIONS];
 
   return (req: any, res: any, next?: () => void) => {
     const rawUrl: string = req.url ?? "";
@@ -161,12 +174,19 @@ export function simMiddleware(options?: SimMiddlewareOptions) {
       let html = loadHtml();
 
       if (state) {
-        // Pass real serve-sim URLs directly. The client parses the MJPEG
-        // stream via fetch() (CORS is fine — serve-sim sends Access-Control-Allow-Origin: *)
-        // and connects to the WS directly (WS has no CORS).
+        const routeBase = base || "";
         const config = JSON.stringify({
           ...state,
-          logsEndpoint: base + "/logs",
+          ...(cliOptions?.proxyStreams ? {
+            url: routeBase || "/",
+            streamUrl: routeBase + "/stream.mjpeg",
+            wsUrl: routeBase + "/ws",
+          } : {}),
+          switchDeviceEndpoint: cliOptions?.managedDeviceSwitch
+            ? routeBase + "/switch-device"
+            : undefined,
+          logsEndpoint: eventStreams ? routeBase + "/logs" : undefined,
+          appStateEndpoint: eventStreams ? routeBase + "/appstate" : undefined,
         });
         const configScript = `<script>window.__SIM_PREVIEW__=${config}</script>`;
         html = html.replace("<!--__SIM_PREVIEW_CONFIG__-->", configScript);
@@ -222,7 +242,7 @@ export function simMiddleware(options?: SimMiddlewareOptions) {
     }
 
     // SSE: simctl log stream
-    if (url === base + "/logs") {
+    if (eventStreams && url === base + "/logs") {
       const states = readServeSimStates();
       if (states.length === 0) {
         res.writeHead(404);
@@ -264,7 +284,7 @@ export function simMiddleware(options?: SimMiddlewareOptions) {
     // parsed from SpringBoard's "Setting process visibility to: Foreground"
     // log line. Filtering is done here (not in the browser) so the SSE stream
     // stays narrow and the client can listen without rate-limit concerns.
-    if (url === base + "/appstate") {
+    if (eventStreams && url === base + "/appstate") {
       const states = readServeSimStates();
       if (states.length === 0) {
         res.writeHead(404);

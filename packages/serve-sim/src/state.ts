@@ -9,6 +9,12 @@ export const STATE_DIR = join(tmpdir(), "serve-sim");
  *  @deprecated Use `stateFileForDevice(udid)` for multi-device support. Kept for backward compat. */
 export const STATE_FILE = join(STATE_DIR, "server.json");
 
+/** Detached public-preview state, following the same runtime-state convention. */
+export const TUNNEL_STATE_FILE = join(STATE_DIR, "tunnel.json");
+
+/** Cloudflare and public-preview lifecycle output. */
+export const TUNNEL_LOG_FILE = join(STATE_DIR, "tunnel.log");
+
 /** Per-device state file: `/tmp/serve-sim/server-{udid}.json` */
 export function stateFileForDevice(udid: string): string {
   return join(STATE_DIR, `server-${udid}.json`);

@@ -44,7 +44,7 @@ function useMjpegStream(streamUrl: string | null) {
     // ?raw=1 tells the server to use Content-Type application/octet-stream
     // instead of multipart/x-mixed-replace; WebKit refuses to expose
     // multipart bodies to fetch()'s ReadableStream.
-    const fetchUrlObj = new URL(streamUrl);
+    const fetchUrlObj = new URL(streamUrl, window.location.href);
     fetchUrlObj.searchParams.set("raw", "1");
     const fetchUrl = fetchUrlObj.toString();
     (async () => {
@@ -158,6 +158,8 @@ declare global {
       port: number;
       device: string;
       logsEndpoint?: string;
+      appStateEndpoint?: string;
+      switchDeviceEndpoint?: string;
     };
   }
 }
@@ -1315,7 +1317,9 @@ function App() {
   // Touch/button relay via direct WebSocket
   const wsRef = useRef<WebSocket | null>(null);
   useEffect(() => {
-    const ws = new WebSocket(config.wsUrl);
+    const wsUrl = new URL(config.wsUrl, window.location.href);
+    wsUrl.protocol = wsUrl.protocol === "https:" ? "wss:" : "ws:";
+    const ws = new WebSocket(wsUrl);
     ws.binaryType = "arraybuffer";
     wsRef.current = ws;
     return () => { ws.close(); wsRef.current = null; };
@@ -1355,7 +1359,8 @@ function App() {
     return () => window.removeEventListener("resize", onResize);
   }, []);
   useEffect(() => {
-    const es = new EventSource("/appstate");
+    if (!config.appStateEndpoint) return;
+    const es = new EventSource(config.appStateEndpoint);
     let timer: ReturnType<typeof setTimeout> | null = null;
     es.onmessage = (e) => {
       try {
@@ -1368,7 +1373,7 @@ function App() {
       } catch {}
     };
     return () => { if (timer) clearTimeout(timer); es.close(); };
-  }, []);
+  }, [config.appStateEndpoint]);
 
   // Cmd+R to reload the RN/Expo bundle. RCTKeyCommands on iOS listens for
   // this combo and triggers DevSupport reload. We hold Meta, tap R, release.
@@ -1467,6 +1472,23 @@ function App() {
     // preview reads whichever server-*.json state file exists, so the new
     // helper becomes the active stream after reload.
     try {
+      if (config.switchDeviceEndpoint) {
+        const response = await fetch(config.switchDeviceEndpoint, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            fromDevice: config.device,
+            toDevice: d.udid,
+          }),
+        });
+        const result = await response.json().catch(() => null);
+        if (!response.ok) {
+          throw new Error(result?.error ?? "Failed to switch simulator");
+        }
+        window.location.reload();
+        return;
+      }
+
       if (d.state !== "Booted") {
         await execOnHost(`xcrun simctl boot ${d.udid}`);
       }
@@ -1476,7 +1498,7 @@ function App() {
     } catch {
       setSwitching(false);
     }
-  }, [switching, config.device]);
+  }, [switching, config.device, config.switchDeviceEndpoint]);
 
   // Drag/drop images, videos, or .ipa files onto the simulator.
   // Media → Photos (addmedia); .ipa → install.

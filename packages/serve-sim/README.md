@@ -9,6 +9,52 @@ npx serve-sim
 # → Preview at http://localhost:3200
 ```
 
+To reach the preview from anywhere without screen sharing or remote desktop,
+start an ephemeral Cloudflare Quick Tunnel:
+
+```sh
+brew install cloudflared   # one-time macOS prerequisite
+npx serve-sim --tunnel
+# → Public: https://random-words.trycloudflare.com/?token=...
+```
+
+Only the `cloudflared` binary is required. Quick Tunnels do not require a
+Cloudflare account, `cloudflared login`, DNS configuration, a custom domain, or
+a tunnel created in advance. If `cloudflared` is missing, `serve-sim` exits
+with an installation hint and cleans up the preview session it started; local
+usage without `--tunnel` is unaffected.
+
+Open the complete `Public` URL in a browser on another computer or mobile
+device. The first request exchanges its token for a secure, host-only browser
+cookie and redirects to a clean URL. Keep the original complete URL if you need
+to authorize another browser or device.
+
+The complete URL is an access credential: keep it private. Anyone who has it
+can control the simulator and use the preview's host-command features. The
+server rejects requests without the resulting cookie. `Ctrl+C` closes the
+preview, its tunnel, and any simulator helper that session started. A helper
+that was already running independently remains independent.
+
+The Mac must stay powered on and awake with `serve-sim` running. Quick Tunnel
+hostnames change on every run and Cloudflare intends them for development and
+testing rather than permanent hosting. Quick Tunnels also do not support
+Server-Sent Events, so browser log forwarding and automatic foreground-app
+detection are disabled in `--tunnel` mode; video and simulator controls are
+proxied over HTTP and WebSocket and remain available.
+
+To keep the public preview running after the launching terminal exits, use
+detached mode. It keeps the Mac awake against idle sleep while the session is
+running:
+
+```sh
+npx serve-sim --tunnel --detach
+npx serve-sim --kill                 # stop the preview, tunnel, and owned helper
+```
+
+Tunnel lifecycle events and `cloudflared` diagnostics use the existing runtime
+directory at `$TMPDIR/serve-sim/tunnel.log`. The access token is not written to
+that log.
+
 https://github.com/user-attachments/assets/fbf890f4-c8c7-4684-82be-d677b8a188f8
 
 `serve-sim` spawns a small Swift helper that captures the simulator's framebuffer via `simctl io`, exposes it as an MJPEG stream + WebSocket control channel, and serves a React preview UI on top. It works with any booted iOS Simulator — no Xcode plugin, no instrumentation in your app.
@@ -37,6 +83,7 @@ Requires macOS with Xcode command line tools (`xcrun simctl`).
 
 ```
 serve-sim [device...]                 Start preview server (default: localhost:3200)
+serve-sim --tunnel [device...]        Start a temporary Cloudflare public preview
 serve-sim --no-preview [device...]    Stream in foreground without a preview server
 serve-sim gesture '<json>' [-d udid]  Send a touch gesture
 serve-sim button [name] [-d udid]     Send a button press (default: home)
@@ -50,9 +97,10 @@ serve-sim memory-warning [-d udid]    Simulate a memory warning
 
 Options:
   -p, --port <port>   Starting port (preview default: 3200, stream default: 3100)
-  -d, --detach        Spawn helper and exit (daemon mode)
+  -d, --detach        Run in background (stream helper or public preview)
   -q, --quiet         JSON-only output
       --no-preview    Skip the web UI; stream in foreground only
+      --tunnel        Publish a protected Cloudflare Quick Tunnel (alias: --public)
       --list [device] List running streams
       --kill [device] Kill running stream(s)
 ```
@@ -61,10 +109,12 @@ Options:
 
 ```sh
 serve-sim                              # auto-detect booted sim, open preview
+serve-sim --tunnel                     # temporary private URL for remote access
+serve-sim --tunnel --detach            # keep the public preview running in background
 serve-sim "iPhone 16 Pro"              # target a specific device
 serve-sim --detach                     # start a background helper, return JSON
 serve-sim --list                       # show running streams
-serve-sim --kill                       # stop all helpers
+serve-sim --kill                       # stop the public tunnel and all helpers
 ```
 
 Multiple booted simulators are supported — pass several device names, or leave it empty to attach to all of them.

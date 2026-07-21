@@ -1,10 +1,26 @@
 #!/usr/bin/env bun
 import { execSync, spawn as nodeSpawn, type ChildProcess } from "child_process";
-import { chmodSync, existsSync, mkdirSync, openSync, closeSync, readFileSync, unlinkSync, writeFileSync } from "fs";
+import { appendFileSync, chmodSync, existsSync, mkdirSync, openSync, closeSync, readFileSync, unlinkSync, writeFileSync } from "fs";
 import { createHash } from "crypto";
 import { homedir, networkInterfaces } from "os";
 import { join, resolve } from "path";
-import { STATE_DIR, stateFileForDevice, listStateFiles } from "./state";
+import {
+  STATE_DIR,
+  TUNNEL_LOG_FILE,
+  TUNNEL_STATE_FILE,
+  stateFileForDevice,
+  listStateFiles,
+} from "./state";
+import {
+  authorizeTunnelRequest,
+  createTunnelAccessToken,
+  findCloudflared,
+  startQuickTunnel,
+} from "./quick-tunnel";
+import {
+  verifiedOwnedHelpers,
+  type HelperIdentity,
+} from "./helper-ownership";
 
 // Embed the Swift helper so `bun build --compile` produces a self-contained
 // `serve-sim` binary. In dev / the un-compiled ESM bin the returned path is a
@@ -19,6 +35,18 @@ interface ServerState {
   url: string;
   streamUrl: string;
   wsUrl: string;
+}
+
+interface DetachedTunnelState {
+  pid: number;
+  cloudflaredPid: number;
+  helperPids: number[];
+  helpers: HelperIdentity[];
+  port: number;
+  publicUrl: string;
+  localUrl: string;
+  logFile: string;
+  startedAt: string;
 }
 
 function ensureStateDir() {
@@ -131,6 +159,64 @@ function clearState(udid?: string) {
   }
 }
 
+function readDetachedTunnelState(): DetachedTunnelState | null {
+  try {
+    if (!existsSync(TUNNEL_STATE_FILE)) return null;
+    return JSON.parse(readFileSync(TUNNEL_STATE_FILE, "utf-8")) as DetachedTunnelState;
+  } catch {
+    return null;
+  }
+}
+
+function clearDetachedTunnelState() {
+  try { unlinkSync(TUNNEL_STATE_FILE); } catch {}
+}
+
+function writeDetachedTunnelState(state: DetachedTunnelState) {
+  ensureStateDir();
+  writeFileSync(TUNNEL_STATE_FILE, JSON.stringify(state, null, 2), { mode: 0o600 });
+  chmodSync(TUNNEL_STATE_FILE, 0o600);
+}
+
+function readRawState(udid: string): ServerState | null {
+  try {
+    const state = JSON.parse(readFileSync(stateFileForDevice(udid), "utf-8")) as ServerState;
+    return state.device === udid ? state : null;
+  } catch {
+    return null;
+  }
+}
+
+function clearStateIfMatches(udid: string, pid: number) {
+  const state = readRawState(udid);
+  if (state?.pid !== pid) return;
+  try { unlinkSync(stateFileForDevice(udid)); } catch {}
+}
+
+/**
+ * Stop a helper only while its per-device state file still identifies it.
+ * Unlike stopProcess(), this intentionally never escalates to SIGKILL: after
+ * SIGTERM the PID can be reaped and reused, so a later PID-only signal would
+ * no longer have a safe identity check.
+ */
+function stopHelperIfCurrent(helper: HelperIdentity): boolean {
+  const current = readRawState(helper.device);
+  if (current?.pid !== helper.pid) return false;
+  try {
+    process.kill(helper.pid, "SIGTERM");
+  } catch {
+    clearStateIfMatches(helper.device, helper.pid);
+    return false;
+  }
+  clearStateIfMatches(helper.device, helper.pid);
+
+  const deadline = Date.now() + 500;
+  while (Date.now() < deadline) {
+    try { process.kill(helper.pid, 0); Bun.sleepSync(25); } catch { break; }
+  }
+  return true;
+}
+
 function findHelperBinary(): string {
   const isEmbedded = swiftHelperEmbeddedPath.startsWith("/$bunfs/");
 
@@ -222,8 +308,12 @@ function getDeviceName(udid: string): string | null {
   return null;
 }
 
+function isDeviceUdid(value: string): boolean {
+  return /^[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}$/i.test(value);
+}
+
 function resolveDevice(nameOrUDID: string): string {
-  if (/^[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}$/i.test(nameOrUDID)) {
+  if (isDeviceUdid(nameOrUDID)) {
     return nameOrUDID;
   }
   try {
@@ -356,7 +446,7 @@ async function findAvailablePort(start: number): Promise<number> {
   throw new Error(`No available port found in range ${start}-${start + 99}`);
 }
 
-async function ensureBooted(udid: string): Promise<void> {
+async function ensureBooted(udid: string, fatal = true): Promise<void> {
   bootDevice(udid);
   // `simctl bootstatus -b` blocks until the device's services are actually ready
   // (not just flipped to "Booted"). Much more reliable than polling `simctl list`.
@@ -368,7 +458,9 @@ async function ensureBooted(udid: string): Promise<void> {
     });
   } catch (err: any) {
     if (!isDeviceBooted(udid)) {
-      console.error(`Device ${udid} failed to reach booted state: ${err.stderr || err.message}`);
+      const reason = `Device ${udid} failed to reach booted state: ${err.stderr || err.message}`;
+      if (!fatal) throw new Error(reason);
+      console.error(reason);
       process.exit(1);
     }
   }
@@ -492,9 +584,9 @@ async function spawnHelperAttached(opts: SpawnHelperOptions): Promise<{
 async function startHelper(
   udid: string,
   port: number,
-  opts: { detach: boolean },
+  opts: { detach: boolean; fatal?: boolean },
 ): Promise<{ pid: number; child?: ChildProcess }> {
-  await ensureBooted(udid);
+  await ensureBooted(udid, opts.fatal ?? true);
 
   const host = "127.0.0.1";
   const helperPath = findHelperBinary();
@@ -547,6 +639,7 @@ async function startHelper(
   }
 
   const reason = lastLog ? `Helper failed:\n${lastLog}` : "Helper process failed to start";
+  if (opts.fatal === false) throw new Error(reason);
   console.error(reason);
   process.exit(1);
 }
@@ -680,7 +773,11 @@ async function follow(devices: string[], startPort: number, quiet: boolean) {
 }
 
 /** Detach mode (--detach). Spawns helpers and returns their states. */
-async function detach(devices: string[], startPort: number): Promise<ServerState[]> {
+async function detach(
+  devices: string[],
+  startPort: number,
+  opts: { fatal?: boolean } = {},
+): Promise<ServerState[]> {
   const udids = devices.length > 0
     ? devices.map(resolveDevice)
     : (() => {
@@ -705,7 +802,7 @@ async function detach(devices: string[], startPort: number): Promise<ServerState
     }
 
     port = await findAvailablePort(port);
-    await startHelper(udid, port, { detach: true });
+    await startHelper(udid, port, { detach: true, fatal: opts.fatal });
 
     const host = "127.0.0.1";
     states.push({
@@ -736,6 +833,64 @@ function printStatesJSON(states: ServerState[]) {
       })),
     }));
   }
+}
+
+function currentCliCommand(args: string[]): { executable: string; args: string[] } {
+  const entrypoint = process.argv[1];
+  const runningFromSource = Boolean(entrypoint && /\.[cm]?[jt]sx?$/.test(entrypoint));
+  return {
+    executable: process.execPath,
+    args: runningFromSource ? [entrypoint!, ...args] : args,
+  };
+}
+
+/** Spawn the complete public preview outside the caller's terminal session. */
+async function detachTunnelPreview(
+  devices: string[],
+  port: number,
+  portExplicit: boolean,
+): Promise<DetachedTunnelState> {
+  const existing = readDetachedTunnelState();
+  if (existing && isProcessAlive(existing.pid)) return existing;
+  clearDetachedTunnelState();
+  ensureStateDir();
+
+  const childArgs = ["--tunnel", "--tunnel-child"];
+  if (portExplicit) childArgs.push("--port", String(port));
+  childArgs.push(...devices);
+  const command = currentCliCommand(childArgs);
+  const logFd = openSync(TUNNEL_LOG_FILE, "a", 0o600);
+  const child = nodeSpawn(command.executable, command.args, {
+    detached: true,
+    stdio: ["ignore", logFd, logFd],
+  });
+  child.unref();
+  closeSync(logFd);
+
+  if (!child.pid) throw new Error("Failed to spawn detached public preview");
+
+  // Keep the Mac awake while the detached preview exists. This assertion is
+  // scoped to the child PID and exits automatically with it.
+  if (process.platform === "darwin" && existsSync("/usr/bin/caffeinate")) {
+    const caffeinate = nodeSpawn("/usr/bin/caffeinate", ["-i", "-w", String(child.pid)], {
+      detached: true,
+      stdio: "ignore",
+    });
+    caffeinate.unref();
+  }
+
+  const deadline = Date.now() + 45_000;
+  while (Date.now() < deadline) {
+    const state = readDetachedTunnelState();
+    if (state && isProcessAlive(state.pid)) return state;
+    if (!isProcessAlive(child.pid)) break;
+    await Bun.sleep(100);
+  }
+
+  try { process.kill(child.pid, "SIGTERM"); } catch {}
+  let diagnostics = "";
+  try { diagnostics = readFileSync(TUNNEL_LOG_FILE, "utf-8").slice(-16_000); } catch {}
+  throw new Error(`Detached public preview did not become ready.\n${diagnostics.trim()}`);
 }
 
 /** List running streams (--list). */
@@ -789,6 +944,11 @@ function killStreams(deviceArg?: string) {
     clearState(udid);
     console.log(JSON.stringify({ disconnected: true, device: state.device }));
   } else {
+    const tunnel = readDetachedTunnelState();
+    if (tunnel && isProcessAlive(tunnel.pid)) {
+      try { process.kill(tunnel.pid, "SIGTERM"); } catch {}
+    }
+    clearDetachedTunnelState();
     const states = readAllStates();
     if (states.length === 0) {
       console.log(JSON.stringify({ disconnected: true, devices: [] }));
@@ -1027,26 +1187,152 @@ async function memoryWarning(args: string[]) {
 
 // ─── Serve preview ───
 
-async function serve(servePort: number, devices: string[], portExplicit: boolean) {
+async function serve(
+  servePort: number,
+  devices: string[],
+  portExplicit: boolean,
+  tunnelMode: boolean,
+  detachedTunnelChild: boolean,
+) {
   // Ensure a serve-sim stream is running (start one if not)
   const existing = readAllStates();
+  let ownedHelpers: HelperIdentity[] = [];
+  let activeSwitch: Promise<ServerState> | null = null;
+  let shuttingDown = false;
+
+  const currentOwnedHelpers = () => {
+    if (tunnelMode) {
+      const state = readDetachedTunnelState();
+      if (state?.pid === process.pid && Array.isArray(state.helpers)) {
+        const merged = new Map<string, HelperIdentity>();
+        for (const helper of [...ownedHelpers, ...state.helpers]) {
+          merged.set(`${helper.device}:${helper.pid}`, helper);
+        }
+        ownedHelpers = [...merged.values()];
+      }
+    }
+    return verifiedOwnedHelpers(ownedHelpers, readRawState);
+  };
+
+  const persistOwnedHelpers = () => {
+    if (!tunnelMode) return;
+    const state = readDetachedTunnelState();
+    if (!state || state.pid !== process.pid) return;
+    state.helpers = ownedHelpers;
+    state.helperPids = ownedHelpers.map((helper) => helper.pid);
+    writeDetachedTunnelState(state);
+  };
+
+  const stopOwnedHelpers = (onEvent?: (message: string) => void) => {
+    const verified = currentOwnedHelpers();
+    const verifiedKeys = new Set(verified.map((helper) => `${helper.device}:${helper.pid}`));
+    for (const helper of ownedHelpers) {
+      if (!verifiedKeys.has(`${helper.device}:${helper.pid}`)) {
+        onEvent?.(`skipping stale helperPid=${helper.pid} device=${helper.device}`);
+      }
+    }
+    ownedHelpers = [];
+    for (const helper of verified) {
+      // Re-read immediately before signalling to narrow the state-file race.
+      const current = readRawState(helper.device);
+      if (current?.pid !== helper.pid) {
+        onEvent?.(`skipping changed helperPid=${helper.pid} device=${helper.device}`);
+        continue;
+      }
+      onEvent?.(`stopping owned helperPid=${helper.pid} device=${helper.device}`);
+      stopHelperIfCurrent(helper);
+    }
+  };
+
+  // Cover startup failures that happen before the full signal handlers below
+  // are installed. The exit event is synchronous, so only signal here; normal
+  // shutdown uses stopOwnedHelpers() and waits for each helper to exit.
+  process.on("exit", () => {
+    for (const helper of currentOwnedHelpers()) {
+      const current = readRawState(helper.device);
+      if (current?.pid !== helper.pid) continue;
+      try { process.kill(helper.pid, "SIGTERM"); } catch {}
+      try { clearStateIfMatches(helper.device, helper.pid); } catch {}
+    }
+  });
+
   if (existing.length === 0) {
     console.log("Starting simulator stream...");
-    await detach(devices, 3100);
+    ownedHelpers = (await detach(devices, 3100)).map(({ device, pid }) => ({ device, pid }));
   }
 
+  const performDeviceSwitch = async (fromDevice: string, toDevice: string): Promise<ServerState> => {
+    if (!isDeviceUdid(fromDevice) || !isDeviceUdid(toDevice)) {
+      throw new Error("Device switching requires valid simulator UDIDs");
+    }
+
+    if (fromDevice === toDevice) {
+      const current = readState(toDevice);
+      if (!current) throw new Error("The selected simulator helper is not running");
+      return current;
+    }
+
+    await ensureBooted(toDevice, false);
+
+    const previous = readRawState(fromDevice);
+    if (previous && isProcessAlive(previous.pid)) {
+      stopHelperIfCurrent({ device: fromDevice, pid: previous.pid });
+    }
+    ownedHelpers = ownedHelpers.filter((helper) => helper.device !== fromDevice);
+
+    const targetWasRunning = readState(toDevice);
+    const target = targetWasRunning ?? (await detach([toDevice], 3100, { fatal: false }))[0];
+    if (!target) throw new Error("Failed to start the selected simulator helper");
+
+    // A helper this preview actually started belongs to its lifecycle. A
+    // pre-existing target helper remains independent.
+    if (!targetWasRunning) {
+      ownedHelpers = [
+        ...ownedHelpers.filter((helper) => helper.device !== target.device),
+        { device: target.device, pid: target.pid },
+      ];
+    }
+    persistOwnedHelpers();
+    return target;
+  };
+
+  const switchOwnedDevice = async (fromDevice: string, toDevice: string): Promise<ServerState> => {
+    if (shuttingDown) throw new Error("serve-sim is shutting down");
+    if (activeSwitch) throw new Error("A simulator switch is already in progress");
+    const operation = performDeviceSwitch(fromDevice, toDevice);
+    activeSwitch = operation;
+    try {
+      return await operation;
+    } finally {
+      if (activeSwitch === operation) activeSwitch = null;
+    }
+  };
+
   const { simMiddleware } = await import("./middleware");
-  const middleware = simMiddleware({ basePath: "/" });
+  const tunnelAccessToken = tunnelMode ? createTunnelAccessToken() : undefined;
+  const middleware = simMiddleware({
+    basePath: "/",
+    eventStreams: !tunnelMode,
+    [Symbol.for("serve-sim.internal.cliMiddlewareOptions")]: {
+      proxyStreams: tunnelMode,
+      managedDeviceSwitch: true,
+    },
+  } as import("./middleware").SimMiddlewareOptions);
 
   // Try requested port; if busy and the user didn't pin it, scan forward.
   const maxScan = portExplicit ? 1 : 50;
   let boundPort = servePort;
   let lastErr: unknown;
   let bound = false;
+  let previewServer: ReturnType<typeof bindPreviewServer> | null = null;
   for (let i = 0; i < maxScan; i++) {
     const p = servePort + i;
     try {
-      bindPreviewServer(p, middleware);
+      previewServer = bindPreviewServer(p, middleware, {
+        tunnelAccessToken,
+        proxyStreams: tunnelMode,
+        switchDevice: switchOwnedDevice,
+      });
       boundPort = p;
       bound = true;
       break;
@@ -1065,26 +1351,216 @@ async function serve(servePort: number, devices: string[], portExplicit: boolean
     } else {
       console.error(`Failed to start preview server: ${(lastErr as any)?.message ?? lastErr}`);
     }
+    stopOwnedHelpers();
     process.exit(1);
   }
 
-  const networkIP = getLocalNetworkIP();
-  console.log("");
-  console.log(`  - Local:   http://localhost:${boundPort}`);
-  if (networkIP) console.log(`  - Network: http://${networkIP}:${boundPort}`);
-  console.log("");
+  let tunnelChild: ChildProcess | null = null;
+  let tunnelLogFile: string | null = null;
+  const logTunnelEvent = (message: string) => {
+    if (!tunnelLogFile) return;
+    try {
+      appendFileSync(tunnelLogFile, `[${new Date().toISOString()}] [serve-sim] ${message}\n`);
+    } catch {}
+  };
 
-  // Exit cleanly on Ctrl+C
-  process.on("SIGINT", () => process.exit(0));
-  process.on("SIGTERM", () => process.exit(0));
+  if (tunnelMode) {
+    const cloudflaredPath = findCloudflared();
+    if (!cloudflaredPath) {
+      previewServer?.stop(true);
+      stopOwnedHelpers();
+      console.error("Cloudflare public mode requires cloudflared. Install it with: brew install cloudflared");
+      process.exit(1);
+    }
+
+    console.log("Starting Cloudflare Quick Tunnel...");
+    ensureStateDir();
+    tunnelLogFile = TUNNEL_LOG_FILE;
+    writeFileSync(
+      tunnelLogFile,
+      `[${new Date().toISOString()}] [serve-sim] launching previewPid=${process.pid} origin=http://127.0.0.1:${boundPort}\n`,
+    );
+    try {
+      const tunnel = await startQuickTunnel(
+        cloudflaredPath,
+        `http://127.0.0.1:${boundPort}`,
+        tunnelLogFile,
+      );
+      tunnelChild = tunnel.child;
+      logTunnelEvent(`ready cloudflaredPid=${tunnelChild.pid ?? "unknown"} publicUrl=${tunnel.url}`);
+      const publicUrl = new URL(tunnel.url);
+      publicUrl.searchParams.set("token", tunnelAccessToken!);
+      const localUrl = new URL(`http://localhost:${boundPort}`);
+      localUrl.searchParams.set("token", tunnelAccessToken!);
+
+      const state: DetachedTunnelState = {
+        pid: process.pid,
+        cloudflaredPid: tunnelChild.pid!,
+        helperPids: ownedHelpers.map((helper) => helper.pid),
+        helpers: ownedHelpers,
+        port: boundPort,
+        publicUrl: publicUrl.toString(),
+        localUrl: localUrl.toString(),
+        logFile: tunnelLogFile,
+        startedAt: new Date().toISOString(),
+      };
+      writeDetachedTunnelState(state);
+
+      if (!detachedTunnelChild) {
+        console.log("");
+        console.log(`  - Local:   ${localUrl}`);
+        console.log(`  - Public:  ${publicUrl}`);
+        console.log("");
+        console.log("  Anyone with the complete URL can control the simulator and run host commands.");
+        console.log("  Keep it private. Ctrl+C closes this temporary tunnel.");
+        console.log("  Quick Tunnels do not support SSE, so browser log forwarding and app detection are off.");
+        console.log(`  Diagnostics: ${tunnelLogFile}`);
+        console.log("");
+      }
+    } catch (error: any) {
+      logTunnelEvent(`startup failed error=${error?.message ?? error}`);
+      previewServer?.stop(true);
+      stopOwnedHelpers(logTunnelEvent);
+      console.error(`Failed to start Cloudflare Quick Tunnel: ${error?.message ?? error}`);
+      process.exit(1);
+    }
+  } else {
+    const networkIP = getLocalNetworkIP();
+    console.log("");
+    console.log(`  - Local:   http://localhost:${boundPort}`);
+    if (networkIP) console.log(`  - Network: http://${networkIP}:${boundPort}`);
+    console.log("");
+  }
+
+  const cleanup = async (exitCode: number, reason: string) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    logTunnelEvent(`shutdown reason=${reason} exitCode=${exitCode}`);
+    if (activeSwitch) {
+      try { await activeSwitch; } catch {}
+    }
+    if (tunnelChild?.pid) stopProcess(tunnelChild.pid);
+    stopOwnedHelpers(logTunnelEvent);
+    if (tunnelMode) clearDetachedTunnelState();
+    previewServer?.stop(true);
+    process.exit(exitCode);
+  };
+
+  if (tunnelChild) {
+    tunnelChild.once("exit", (code, signal) => {
+      if (shuttingDown) return;
+      const reason = `cloudflared exited code=${code ?? "unknown"} signal=${signal ?? "none"}`;
+      console.error(`Cloudflare Quick Tunnel exited unexpectedly (${reason}).`);
+      void cleanup(code ?? 1, reason);
+    });
+  }
+
+  process.on("SIGINT", () => void cleanup(0, "received SIGINT"));
+  process.on("SIGTERM", () => void cleanup(0, "received SIGTERM"));
+  process.on("SIGHUP", () => void cleanup(0, "received SIGHUP"));
+  process.on("exit", (code) => {
+    if (!shuttingDown) logTunnelEvent(`process exit event without cleanup code=${code}`);
+    if (tunnelMode) clearDetachedTunnelState();
+    if (tunnelChild?.pid) {
+      try { process.kill(tunnelChild.pid, "SIGTERM"); } catch {}
+    }
+  });
   await new Promise(() => {});
 }
 
-function bindPreviewServer(port: number, middleware: ReturnType<typeof import("./middleware").simMiddleware>) {
-  return Bun.serve({
+interface PreviewWebSocketData {
+  upstreamUrl: string;
+  upstream: WebSocket | null;
+  pending: Array<string | Uint8Array>;
+  closing: boolean;
+}
+
+interface PreviewServerOptions {
+  tunnelAccessToken?: string;
+  proxyStreams: boolean;
+  switchDevice: (fromDevice: string, toDevice: string) => Promise<ServerState>;
+}
+
+function validProxyCloseCode(code: number): number {
+  return code >= 1000 && code <= 4999 && ![1004, 1005, 1006, 1015].includes(code) ? code : 1000;
+}
+
+async function proxyHelperHttpRequest(state: ServerState, url: URL, signal: AbortSignal): Promise<Response> {
+  const upstreamUrl = new URL(url.pathname + url.search, state.url);
+  try {
+    const upstream = await fetch(upstreamUrl, { signal });
+    const headers = new Headers({
+      "Cache-Control": "no-store, no-transform",
+      "X-Content-Type-Options": "nosniff",
+    });
+    const contentType = upstream.headers.get("content-type");
+    if (contentType) headers.set("Content-Type", contentType);
+    return new Response(upstream.body, { status: upstream.status, headers });
+  } catch (error: any) {
+    if (signal.aborted) throw error;
+    return new Response(`Simulator helper unavailable: ${error?.message ?? error}\n`, { status: 502 });
+  }
+}
+
+function bindPreviewServer(
+  port: number,
+  middleware: ReturnType<typeof import("./middleware").simMiddleware>,
+  options: PreviewServerOptions,
+) {
+  return Bun.serve<PreviewWebSocketData>({
     port,
+    hostname: options.tunnelAccessToken ? "127.0.0.1" : undefined,
     idleTimeout: 255, // max — MJPEG streams are long-lived
-    async fetch(req) {
+    async fetch(req, server) {
+      const url = new URL(req.url);
+
+      if (options.tunnelAccessToken) {
+        const rejection = authorizeTunnelRequest(req, options.tunnelAccessToken);
+        if (rejection) return rejection;
+      }
+
+      if (url.pathname === "/switch-device") {
+        if (req.method !== "POST") {
+          return new Response("Method not allowed\n", {
+            status: 405,
+            headers: { Allow: "POST" },
+          });
+        }
+        try {
+          const body = await req.json() as { fromDevice?: unknown; toDevice?: unknown };
+          if (typeof body.fromDevice !== "string" || typeof body.toDevice !== "string") {
+            return Response.json({ error: "fromDevice and toDevice are required" }, { status: 400 });
+          }
+          if (!isDeviceUdid(body.fromDevice) || !isDeviceUdid(body.toDevice)) {
+            return Response.json({ error: "fromDevice and toDevice must be simulator UDIDs" }, { status: 400 });
+          }
+          const state = await options.switchDevice(body.fromDevice, body.toDevice);
+          return Response.json(state);
+        } catch (error: any) {
+          return Response.json({ error: error?.message ?? "Failed to switch simulator" }, { status: 500 });
+        }
+      }
+
+      if (options.proxyStreams && url.pathname === "/ws") {
+        const state = readState();
+        if (!state) return new Response("No serve-sim device\n", { status: 503 });
+        if (req.headers.get("upgrade")?.toLowerCase() !== "websocket") {
+          return new Response("WebSocket upgrade required\n", { status: 426 });
+        }
+        if (server.upgrade(req, {
+          data: { upstreamUrl: state.wsUrl, upstream: null, pending: [], closing: false },
+        })) {
+          return undefined;
+        }
+        return new Response("WebSocket upgrade failed\n", { status: 400 });
+      }
+
+      if (options.proxyStreams && (url.pathname === "/stream.mjpeg" || url.pathname === "/config")) {
+        const state = readState();
+        if (!state) return new Response("No serve-sim device\n", { status: 503 });
+        return proxyHelperHttpRequest(state, url, req.signal);
+      }
+
       // Methods that may carry a body get it pre-read here so the shim can
       // replay it as Node-style "data"/"end" events. Without this, any
       // middleware that reads `req.on("data"/"end")` hangs forever — which
@@ -1094,7 +1570,6 @@ function bindPreviewServer(port: number, middleware: ReturnType<typeof import(".
       const bodyBuf = hasBody ? new Uint8Array(await req.arrayBuffer()) : null;
       return new Promise<Response>((resolve) => {
         // Minimal Node-style req/res shim
-        const url = new URL(req.url);
         const listeners: Record<string, Array<(arg?: any) => void>> = {};
         const nodeReq: any = {
           url: url.pathname + url.search,
@@ -1170,6 +1645,54 @@ function bindPreviewServer(port: number, middleware: ReturnType<typeof import(".
         });
       });
     },
+    websocket: {
+      open(ws) {
+        const upstream = new WebSocket(ws.data.upstreamUrl);
+        upstream.binaryType = "arraybuffer";
+        ws.data.upstream = upstream;
+
+        upstream.onopen = () => {
+          for (const message of ws.data.pending) upstream.send(message);
+          ws.data.pending.length = 0;
+        };
+        upstream.onmessage = (event) => {
+          if (ws.data.closing) return;
+          if (typeof event.data === "string" || event.data instanceof ArrayBuffer) {
+            ws.send(event.data);
+          } else if (ArrayBuffer.isView(event.data)) {
+            ws.send(event.data);
+          }
+        };
+        upstream.onerror = () => {
+          if (ws.data.closing) return;
+          ws.data.closing = true;
+          ws.close(1011, "Simulator control connection failed");
+        };
+        upstream.onclose = (event) => {
+          if (ws.data.closing) return;
+          ws.data.closing = true;
+          ws.close(validProxyCloseCode(event.code), event.reason);
+        };
+      },
+      message(ws, message) {
+        const upstream = ws.data.upstream;
+        if (upstream?.readyState === WebSocket.OPEN) {
+          upstream.send(message);
+        } else {
+          ws.data.pending.push(typeof message === "string" ? message : new Uint8Array(message));
+        }
+      },
+      close(ws, code, reason) {
+        if (ws.data.closing) return;
+        ws.data.closing = true;
+        const upstream = ws.data.upstream;
+        if (upstream && (upstream.readyState === WebSocket.OPEN || upstream.readyState === WebSocket.CONNECTING)) {
+          upstream.close(validProxyCloseCode(code), reason);
+        }
+      },
+      idleTimeout: 255,
+      sendPings: true,
+    },
   });
 }
 
@@ -1179,6 +1702,7 @@ serve-sim - Stream iOS Simulator to the browser
 
 Usage:
   serve-sim [device...]                 Start preview server (default: localhost:3200)
+  serve-sim --tunnel [device...]        Start a temporary Cloudflare public preview
   serve-sim --no-preview [device...]    Stream in foreground without a preview server
   serve-sim gesture '<json>' [-d udid]  Send a touch gesture
   serve-sim button [name] [-d udid]     Send a button press (default: home)
@@ -1192,15 +1716,19 @@ Usage:
 
 Options:
   -p, --port <port>   Starting port (preview default: 3200, stream default: 3100)
-  -d, --detach        Spawn helper and exit (daemon mode)
+  -d, --detach        Run in background (stream helper or public preview)
   -q, --quiet         Suppress human-readable output, JSON only
       --no-preview    Skip the web preview server; stream in foreground only
+      --tunnel        Publish an access-token-protected Cloudflare Quick Tunnel
+                      (alias: --public)
       --list [device] List running streams
       --kill [device] Kill running stream(s)
   -h, --help          Show this help
 
 Examples:
   serve-sim                             Open simulator preview at localhost:3200
+  serve-sim --tunnel                    Open a private temporary URL from anywhere
+  serve-sim --tunnel --detach           Keep a public preview running in background
   serve-sim -p 8080                     Preview on a custom port
   serve-sim --no-preview                Auto-detect booted sim, stream in foreground
   serve-sim --no-preview "iPhone 16 Pro" Stream a specific device (no preview)
@@ -1243,6 +1771,8 @@ let list = false;
 let kill = false;
 let help = false;
 let noPreview = false;
+let tunnelMode = false;
+let detachedTunnelChild = false;
 const positionalDevices: string[] = [];
 let listDevice: string | undefined;
 let killDevice: string | undefined;
@@ -1261,6 +1791,13 @@ for (let i = 0; i < argv.length; i++) {
       break;
     case "--no-preview":
       noPreview = true;
+      break;
+    case "--tunnel": case "--public":
+      tunnelMode = true;
+      break;
+    case "--tunnel-child":
+      detachedTunnelChild = true;
+      tunnelMode = true;
       break;
     case "--list": case "-l":
       list = true;
@@ -1295,6 +1832,12 @@ if (help) {
   process.exit(0);
 }
 
+if (tunnelMode && (noPreview || list || kill)) {
+  console.error("--tunnel is only available with the preview server (not --no-preview, --list, or --kill).\n");
+  printHelp();
+  process.exit(1);
+}
+
 if (list) {
   listStreams(listDevice);
   process.exit(0);
@@ -1305,11 +1848,24 @@ if (kill) {
   process.exit(0);
 }
 
-if (detachMode) {
+if (tunnelMode && detachMode && !detachedTunnelChild) {
+  const state = await detachTunnelPreview(
+    positionalDevices,
+    startPort ?? 3200,
+    startPort !== undefined,
+  );
+  console.log(JSON.stringify(state));
+} else if (detachMode) {
   const states = await detach(positionalDevices, startPort ?? 3100);
   printStatesJSON(states);
 } else if (noPreview) {
   await follow(positionalDevices, startPort ?? 3100, quiet);
 } else {
-  await serve(startPort ?? 3200, positionalDevices, startPort !== undefined);
+  await serve(
+    startPort ?? 3200,
+    positionalDevices,
+    startPort !== undefined,
+    tunnelMode,
+    detachedTunnelChild,
+  );
 }
